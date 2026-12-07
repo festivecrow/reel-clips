@@ -33,8 +33,8 @@ jobs:
           UA = {"User-Agent": f"reel-clip-fetcher/2.0 (https://github.com/{REPO}; personal use) python-urllib"}
           API = "https://commons.wikimedia.org/w/api.php?"
           OK_LICENSE = re.compile(r"^(CC BY(-SA)? [0-9.]+|CC0|Public domain|PDM)", re.I)
-          MAX_SECONDS = 120
-          MAX_FILES = 70
+          MAX_SECONDS = 60
+          MAX_FILES = 120
 
           def get(url):
               for attempt in range(8):
@@ -55,16 +55,23 @@ jobs:
           if os.environ["MODE"] == "files":
               titles = ["File:" + t.strip().removeprefix("File:") for t in os.environ["FILES"].split("|") if t.strip()]
           else:
+              # Best queries first; results are deduped and capped at MAX_FILES.
               queries = [
-                  "fail", "fails", "falls", "falling", "fall down", "crash", "crashes", "wipeout", "wipe out",
-                  "slip", "slips", "slipping", "trip", "faceplant", "tumble", "blooper", "oops", "accident",
-                  "skateboard fall", "bike crash", "bicycle crash", "ski fall", "snowboard fall", "trampoline",
-                  "rodeo thrown", "bull riding", "parkour", "slackline", "unicycle", "ice skating fall",
-                  "surfing wipeout", "motocross crash", "jump", "stunt", "kayak flip", "rope swing",
+                  "funny", "humor", "epic fail", "falls off", "fell off", "falls over", "knocked over",
+                  "crashes into", "slips on", "trips over", "wipeout", "faceplant", "blooper", "oops",
+                  "mishap", "clumsy", "prank", "lazy", "unboxing", "goes wrong", "gone wrong", "almost",
+                  "cat jumps", "cat fails", "dog slips", "dog funny", "goat", "parrot", "raccoon", "seagull steals",
                   'incategory:"Videos of road accidents"', 'incategory:"Videos of skateboarding"',
-                  'incategory:"Videos of BMX"', 'incategory:"Videos of rodeos"', 'incategory:"Videos of parkour"',
-                  'incategory:"Videos of slacklining"', 'incategory:"Videos of trampolining"',
+                  'incategory:"Videos of trampolining"', 'incategory:"Videos of slacklining"',
+                  'incategory:"Videos of rodeos"', 'incategory:"Videos of bull riding"',
+                  'incategory:"Humor videos"', 'incategory:"Funny videos"', 'incategory:"Videos of cats playing"',
+                  'incategory:"Videos of dogs playing"', 'incategory:"Videos of goats"',
+                  "skateboard fall", "bike crash", "bicycle crash", "ski fall", "snowboard crash",
+                  "ice skating fall", "surfing wipeout", "rope swing", "unicycle", "pogo stick",
               ]
+              JUNK = re.compile(r"waterfall|falls,|_falls|falls\.|mice|mouse-|PLOS|ultrasound|MRI|"
+                                r"supplementary|trabecular|webinar|lecture|interview|wikipedia|"
+                                r"earthquake|war |missile|military|police|killed|dead|death", re.I)
               seen = set()
               for q in queries:
                   r = api(action="query", list="search", srnamespace=6, srlimit=50,
@@ -85,6 +92,8 @@ jobs:
                   if vi: infos.append((p["title"], vi))
               time.sleep(1)
 
+          rank = {t: i for i, t in enumerate(titles)}
+          infos.sort(key=lambda x: rank.get(x[0], 1e9))  # keep best-query-first order
           os.makedirs("clips", exist_ok=True)
           picked = []
           for title, vi in infos:
@@ -93,6 +102,10 @@ jobs:
               dur = float(vi.get("duration") or 0)
               if os.environ["MODE"] == "search":
                   if not OK_LICENSE.match(lic) or not (2 <= dur <= MAX_SECONDS):
+                      continue
+                  blob = " ".join([title, meta.get("Categories", {}).get("value", ""),
+                                   meta.get("ImageDescription", {}).get("value", "")[:400]])
+                  if JUNK.search(blob):
                       continue
               url = vi["url"]
               for d in vi.get("derivatives", []):
@@ -118,7 +131,7 @@ jobs:
                           f.write(chunk)
               except Exception as e:
                   print("  failed:", e); c["saved_as"] = None
-              time.sleep(5)
+              time.sleep(4)
           json.dump(picked, open("clips/licenses.json", "w"), indent=2)
 
       - name: Publish as a release
