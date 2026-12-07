@@ -1,0 +1,65 @@
+name: Fetch Commons clips
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download clips from Wikimedia Commons
+        shell: python
+        run: |
+          import json, os, urllib.parse, urllib.request
+
+          UA = {"User-Agent": "reel-clip-fetcher/1.0 (GitHub Actions; personal use)"}
+          # name on Commons -> short local name. Long films use a 480p transcode.
+          FILES = [
+              ("Parking Gate Crash.webm", "01_parking_gate.webm", False),
+              ("The Great Walnut Disaster.webm", "02_walnut.webm", False),
+              ("Red fox (Vulpes vulpes) looking for a mouse.webm", "03_fox.webm", False),
+              ("The Rink (1916).webm", "04_the_rink.webm", False),
+              ("Sherlock Jr. (1924).webm", "05_sherlock_jr.webm", True),
+              ("Safety Last (1923).webm", "06_safety_last.webm", True),
+              ("Steamboat Bill Jr. (1928).webm", "07_steamboat_bill.webm", True),
+          ]
+
+          def get(url):
+              return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=120)
+
+          os.makedirs("clips", exist_ok=True)
+          licenses = []
+          for title, out, small in FILES:
+              q = urllib.parse.urlencode({
+                  "action": "query", "format": "json", "titles": "File:" + title,
+                  "prop": "videoinfo", "viprop": "url|derivatives|extmetadata",
+              })
+              page = next(iter(json.load(get("https://commons.wikimedia.org/w/api.php?" + q))["query"]["pages"].values()))
+              info = page["videoinfo"][0]
+              url = info["url"]
+              if small:
+                  for d in info.get("derivatives", []):
+                      if d.get("transcodekey", "").startswith("480p") and "webm" in d.get("type", ""):
+                          url = d["src"]
+                          break
+              meta = info.get("extmetadata", {})
+              licenses.append({
+                  "file": title, "saved_as": out, "downloaded": url,
+                  "license": meta.get("LicenseShortName", {}).get("value"),
+                  "artist": meta.get("Artist", {}).get("value"),
+              })
+              print("downloading", title, "->", url)
+              with get(url) as r, open(os.path.join("clips", out), "wb") as f:
+                  while chunk := r.read(1 << 20):
+                      f.write(chunk)
+          json.dump(licenses, open("clips/licenses.json", "w"), indent=2)
+
+      - name: Publish as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete reel-clips --yes --cleanup-tag || true
+          gh release create reel-clips clips/* --title "Reel clips" --notes "Clips fetched from Wikimedia Commons" --repo "$GITHUB_REPOSITORY"
