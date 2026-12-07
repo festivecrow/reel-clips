@@ -2,6 +2,16 @@ name: Fetch Commons clips
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "search = find short fail videos on Commons; files = download the exact titles below"
+        default: search
+        type: choice
+        options: [search, files]
+      files:
+        description: "files mode only: Commons file titles separated by |"
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -9,27 +19,24 @@ permissions:
 jobs:
   fetch:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - name: Download clips from Wikimedia Commons
+      - name: Find and download clips from Wikimedia Commons
         shell: python
+        env:
+          MODE: ${{ inputs.mode }}
+          FILES: ${{ inputs.files }}
         run: |
-          import json, os, time, urllib.error, urllib.parse, urllib.request
+          import json, os, re, time, urllib.error, urllib.parse, urllib.request
 
           REPO = os.environ.get("GITHUB_REPOSITORY", "unknown")
-          UA = {"User-Agent": f"reel-clip-fetcher/1.1 (https://github.com/{REPO}; personal use) python-urllib"}
-          # name on Commons -> short local name. Long films use a 480p transcode.
-          FILES = [
-              ("Parking Gate Crash.webm", "01_parking_gate.webm", False),
-              ("The Great Walnut Disaster.webm", "02_walnut.webm", False),
-              ("Red fox (Vulpes vulpes) looking for a mouse.webm", "03_fox.webm", False),
-              ("The Rink (1916).webm", "04_the_rink.webm", False),
-              ("Sherlock Jr. (1924).webm", "05_sherlock_jr.webm", True),
-              ("Safety Last (1923).webm", "06_safety_last.webm", True),
-              ("Steamboat Bill Jr. (1928).webm", "07_steamboat_bill.webm", True),
-          ]
+          UA = {"User-Agent": f"reel-clip-fetcher/2.0 (https://github.com/{REPO}; personal use) python-urllib"}
+          API = "https://commons.wikimedia.org/w/api.php?"
+          OK_LICENSE = re.compile(r"^(CC BY(-SA)? [0-9.]+|CC0|Public domain|PDM)", re.I)
+          MAX_SECONDS = 120
+          MAX_FILES = 70
 
           def get(url):
-              # Wikimedia rate-limits bursts (HTTP 429): wait and retry, honoring Retry-After.
               for attempt in range(8):
                   try:
                       return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=300)
@@ -37,40 +44,87 @@ jobs:
                       if e.code not in (429, 503) or attempt == 7:
                           raise
                       wait = int(e.headers.get("Retry-After") or 0) or 15 * (attempt + 1)
-                      print(f"  got {e.code}, waiting {wait}s then retrying")
+                      print(f"  got {e.code}, waiting {wait}s")
                       time.sleep(wait)
 
+          def api(**params):
+              params.update(format="json", formatversion="2")
+              return json.load(get(API + urllib.parse.urlencode(params)))
+
+          titles = []
+          if os.environ["MODE"] == "files":
+              titles = ["File:" + t.strip().removeprefix("File:") for t in os.environ["FILES"].split("|") if t.strip()]
+          else:
+              queries = [
+                  "fail", "fails", "falls", "falling", "fall down", "crash", "crashes", "wipeout", "wipe out",
+                  "slip", "slips", "slipping", "trip", "faceplant", "tumble", "blooper", "oops", "accident",
+                  "skateboard fall", "bike crash", "bicycle crash", "ski fall", "snowboard fall", "trampoline",
+                  "rodeo thrown", "bull riding", "parkour", "slackline", "unicycle", "ice skating fall",
+                  "surfing wipeout", "motocross crash", "jump", "stunt", "kayak flip", "rope swing",
+                  'incategory:"Videos of road accidents"', 'incategory:"Videos of skateboarding"',
+                  'incategory:"Videos of BMX"', 'incategory:"Videos of rodeos"', 'incategory:"Videos of parkour"',
+                  'incategory:"Videos of slacklining"', 'incategory:"Videos of trampolining"',
+              ]
+              seen = set()
+              for q in queries:
+                  r = api(action="query", list="search", srnamespace=6, srlimit=50,
+                          srsearch=f"filetype:video {q}")
+                  for hit in r.get("query", {}).get("search", []):
+                      if hit["title"] not in seen:
+                          seen.add(hit["title"]); titles.append(hit["title"])
+                  time.sleep(1)
+              print(f"{len(titles)} search hits")
+
+          # Fetch info in batches of 40
+          infos = []
+          for i in range(0, len(titles), 40):
+              r = api(action="query", titles="|".join(titles[i:i+40]), prop="videoinfo|imageinfo",
+                      viprop="url|derivatives|extmetadata|size|mediatype", iiprop="size")
+              for p in r["query"]["pages"]:
+                  vi = (p.get("videoinfo") or [None])[0]
+                  if vi: infos.append((p["title"], vi))
+              time.sleep(1)
+
           os.makedirs("clips", exist_ok=True)
-          licenses = []
-          for title, out, small in FILES:
-              q = urllib.parse.urlencode({
-                  "action": "query", "format": "json", "titles": "File:" + title,
-                  "prop": "videoinfo", "viprop": "url|derivatives|extmetadata",
-              })
-              page = next(iter(json.load(get("https://commons.wikimedia.org/w/api.php?" + q))["query"]["pages"].values()))
-              info = page["videoinfo"][0]
-              url = info["url"]
-              if small:
-                  for d in info.get("derivatives", []):
-                      if d.get("transcodekey", "").startswith("480p") and "webm" in d.get("type", ""):
-                          url = d["src"]
-                          break
-              meta = info.get("extmetadata", {})
-              licenses.append({
-                  "file": title, "saved_as": out, "downloaded": url,
-                  "license": meta.get("LicenseShortName", {}).get("value"),
-                  "artist": meta.get("Artist", {}).get("value"),
-              })
-              print("downloading", title, "->", url)
-              with get(url) as r, open(os.path.join("clips", out), "wb") as f:
-                  while chunk := r.read(1 << 20):
-                      f.write(chunk)
-              time.sleep(10)  # be gentle between files
-          json.dump(licenses, open("clips/licenses.json", "w"), indent=2)
+          picked = []
+          for title, vi in infos:
+              meta = vi.get("extmetadata", {})
+              lic = meta.get("LicenseShortName", {}).get("value", "")
+              dur = float(vi.get("duration") or 0)
+              if os.environ["MODE"] == "search":
+                  if not OK_LICENSE.match(lic) or not (2 <= dur <= MAX_SECONDS):
+                      continue
+              url = vi["url"]
+              for d in vi.get("derivatives", []):
+                  if d.get("transcodekey", "").startswith("480p") and "webm" in d.get("type", ""):
+                      url = d["src"]; break
+              picked.append(dict(title=title, duration=dur, license=lic, url=url,
+                                 artist=re.sub("<[^>]+>", "", meta.get("Artist", {}).get("value", "")).strip(),
+                                 description=re.sub("<[^>]+>", "", meta.get("ImageDescription", {}).get("value", ""))[:300].strip(),
+                                 categories=meta.get("Categories", {}).get("value", "")))
+          picked = picked[:MAX_FILES] if os.environ["MODE"] == "search" else picked
+          print(f"downloading {len(picked)} files")
+
+          for n, c in enumerate(picked, 1):
+              safe = re.sub(r"[^A-Za-z0-9._-]+", "_", c["title"].removeprefix("File:"))[:80]
+              out = f"{n:02d}_{safe}"
+              if not out.endswith(".webm") and not out.endswith(".ogv"):
+                  out += ".webm" if ".webm" in c["url"] else ".ogv"
+              c["saved_as"] = out
+              print(n, c["title"], c["duration"], "s", c["license"])
+              try:
+                  with get(c["url"]) as r, open(os.path.join("clips", out), "wb") as f:
+                      while chunk := r.read(1 << 20):
+                          f.write(chunk)
+              except Exception as e:
+                  print("  failed:", e); c["saved_as"] = None
+              time.sleep(5)
+          json.dump(picked, open("clips/licenses.json", "w"), indent=2)
 
       - name: Publish as a release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release delete reel-clips --yes --cleanup-tag || true
-          gh release create reel-clips clips/* --title "Reel clips" --notes "Clips fetched from Wikimedia Commons" --repo "$GITHUB_REPOSITORY"
+          tag="reel-clips-${{ inputs.mode }}"
+          gh release delete "$tag" --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
+          gh release create "$tag" clips/* --title "Reel clips (${{ inputs.mode }})" --notes "Fetched from Wikimedia Commons" --repo "$GITHUB_REPOSITORY"
